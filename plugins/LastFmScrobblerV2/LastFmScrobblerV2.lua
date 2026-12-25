@@ -1791,6 +1791,7 @@ local LEGACY_QUEUE_PATH = plugin.sd_root() .. "/.plugins/.lastfm_scrobbler_v2_qu
 local QUEUE_MAX_RECORDS = 100
 local QUEUE_MAX_BYTES = 65536
 local QUEUE_MAX_AGE = 13 * 24 * 60 * 60
+local SUBMIT_BATCH_SIZE = 50
 local REQUEST_TIMEOUTS = { connect_timeout_ms = 8000, read_timeout_ms = 12000, total_timeout_ms = 20000 }
 local TEMPORARY_ERRORS = { ["11"] = true, ["16"] = true, ["29"] = true }
 local CREDENTIAL_ERRORS = { ["10"] = true, ["13"] = true, ["26"] = true }
@@ -2115,6 +2116,7 @@ local active_requests = {}
 local active_request_tokens = {}
 local account_generation = 0
 local queue_sync_token = nil
+local batch_size_override = nil
 
 local function cancel_request(kind)
   local handle = active_requests[kind]
@@ -2147,6 +2149,7 @@ local function cancel_account_requests()
   account_generation = account_generation + 1
   for kind in pairs(active_requests) do cancel_request(kind) end
   queue_sync_token = nil
+  batch_size_override = nil
   login_in_flight = false
   if login_progress_handle and plugin.close_progress then
     plugin.close_progress(login_progress_handle)
@@ -2476,6 +2479,19 @@ local refresh_main_list
 local open_settings_screen
 local current_record, current_record_account, current_delivery
 
+local function payload_for_batch(items, session_key)
+  local params = { method = "track.scrobble", sk = session_key }
+  for i, item in ipairs(items) do
+    local n = i - 1
+    params["artist[" .. n .. "]"] = item.artist
+    params["track[" .. n .. "]"] = item.title
+    params["timestamp[" .. n .. "]"] = tostring(item.timestamp)
+    params["duration[" .. n .. "]"] = tostring(math.floor(item.duration))
+    if item.album ~= "" then params["album[" .. n .. "]"] = item.album end
+  end
+  return params
+end
+
 local sync_queue
 sync_queue = function()
   if session_expired then
@@ -2522,16 +2538,25 @@ sync_queue = function()
     end
     items = load_queue(key)
   end
-  local item = items[1]
-  if not item then return end
+  local batch = {}
+  for i = 1, #items do
+    if items[i] and items[i].id and not sent_ids[items[i].id] then
+      batch[#batch + 1] = items[i]
+      if #batch >= (batch_size_override or SUBMIT_BATCH_SIZE) then break end
+    end
+  end
+  if #batch == 0 then
+    batch_size_override = nil
+    return
+  end
 
   local token = {}
   queue_sync_token = token
   local generation = account_generation
   local sent_with_credentials = credential_generation
-  local handle = api_call({ method = "track.scrobble", sk = state.session_key, track = item.title,
-    artist = item.artist, album = item.album ~= "" and item.album or nil,
-    timestamp = tostring(item.timestamp), duration = tostring(math.floor(item.duration)) },
+  local ids = {}
+  for i = 1, #batch do ids[i] = batch[i].id end
+  local handle = api_call(payload_for_batch(batch, state.session_key),
     function(status, body, request_error)
       if queue_sync_token == token then
         queue_sync_token = nil
@@ -2552,13 +2577,18 @@ sync_queue = function()
         sync_failures, next_sync_at = 0, 0
         last_failure_network = false
         persistent_error = nil
-        remember_sent(item.id)
-        local removed = remove_queued(key, item.id)
+        for _, id in ipairs(ids) do remember_sent(id) end
+        local removed = true
+        for _, id in ipairs(ids) do
+          if not remove_queued(key, id) then removed = false end
+        end
         last_sent_at = tostring(os.time())
         plugin.storage.set("last_sent_at", last_sent_at)
-        if current_record and current_record.id == item.id and same_account(current_record_account, account_name) then
-          local ignored = body:match('<ignoredMessage[^>]*code="(%d+)"')
-          current_delivery = ignored and ignored ~= "0" and "Not counted by Last.fm" or "Sent to Last.fm"
+        local ignored = body:match('<ignoredMessage[^>]*code="(%d+)"')
+        for _, id in ipairs(ids) do
+          if current_record and current_record.id == id and same_account(current_record_account, account_name) then
+            current_delivery = ignored and ignored ~= "0" and "Not counted by Last.fm" or "Sent to Last.fm"
+          end
         end
         if removed then
           retry_queue(key, true)
@@ -2587,11 +2617,18 @@ sync_queue = function()
         invalidate_session()
         plugin.show_toast(tr(persistent_error))
       elseif code and not TEMPORARY_ERRORS[code] then
-        if current_record and current_record.id == item.id and same_account(current_record_account, account_name) then
+        if #ids > 1 then
+          batch_size_override = 1
+          if refresh_main_list then refresh_main_list() end
+          sync_queue()
+          return
+        end
+        local id = ids[1]
+        if current_record and current_record.id == id and same_account(current_record_account, account_name) then
           current_delivery = "Last.fm rejected this play"
         end
-        remember_sent(item.id)
-        if not remove_queued(key, item.id) then sync_failed("Waiting list could not be updated.") end
+        remember_sent(id)
+        if not remove_queued(key, id) then sync_failed("Waiting list could not be updated.") end
         if refresh_main_list then refresh_main_list() end
         sync_queue()
         return
